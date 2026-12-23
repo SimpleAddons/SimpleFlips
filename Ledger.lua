@@ -167,6 +167,8 @@ function ns.Summarize(db, cutoff, fee, getPrice, getName, through, includes)
     end
     for _, row in pairs(rows) do
         row.average = row.bought > 0 and math.floor(row.spent / row.bought + .5) or 0
+        -- Use remaining FIFO cost, since sold lots may have been purchased at a different price.
+        row.breakEven = row.openQty > 0 and math.ceil(row.openCost * 100 / (row.openQty * (100 - fee))) or nil
         row.market = getPrice(row.id)
         result.openCost = result.openCost + row.openCost
         if row.market and row.market > 0 then
@@ -186,4 +188,47 @@ function ns.Summarize(db, cutoff, fee, getPrice, getName, through, includes)
     end)
     result.roi = result.pricedCost > 0 and result.estimated / result.pricedCost * 100 or nil
     return result
+end
+
+function ns.FilterRows(rows, query, stock, sortKey, descending)
+    local filtered = {}
+    query = (query or ""):lower()
+    for _, row in ipairs(rows) do
+        local matches = query == "" or row.name:lower():find(query, 1, true) or tostring(row.id):find(query, 1, true)
+        local inStock = stock == "All purchases" or stock == "Unsold items" and row.openQty > 0
+            or stock == "Sold items" and row.openQty < row.bought
+        if matches and inStock then filtered[#filtered + 1] = row end
+    end
+    local function sortValue(row)
+        if sortKey == "name" then return row.name:lower() end
+        if sortKey == "estimated" and row.openQty == 0 then return nil end
+        return row[sortKey]
+    end
+    table.sort(filtered, function(a, b)
+        local av, bv = sortValue(a), sortValue(b)
+        if av == bv then
+            if a.name == b.name then return a.id < b.id end
+            return a.name < b.name
+        end
+        if av == nil then return false end
+        if bv == nil then return true end
+        if descending then return av > bv end
+        return av < bv
+    end)
+    return filtered
+end
+
+function ns.PurchaseHistory(db, id, cutoff, through, includes)
+    local records = {}
+    for index, record in ipairs(db.records) do
+        if record.kind == "buy" and record.id == id and record.at >= cutoff
+            and (not through or record.at <= through) and (not includes or includes(record.at, index)) then
+            records[#records + 1] = { record = record, index = index }
+        end
+    end
+    table.sort(records, function(a, b)
+        if a.record.at == b.record.at then return a.index > b.index end
+        return a.record.at > b.record.at
+    end)
+    return records
 end

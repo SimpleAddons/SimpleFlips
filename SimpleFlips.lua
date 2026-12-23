@@ -6,7 +6,19 @@ local quote, commodityOrder, itemOrders, searchCache = nil, nil, {}, {}
 local mailboxOpen, mailRetry = false, false
 local period, page = 3, 1
 local ROWS = 5
+local query, stockIndex, sortKey, descending = "", 1, "last", true
+local stockFilters = { "All purchases", "Unsold items", "Sold items" }
+local periodNames = { "Session", "Today", "Lifetime" }
+local HISTORY_ROWS = 6
 local refresh
+local media = "Interface\\AddOns\\SimpleFlips\\Media\\"
+local paper, leather, green = media .. "Parchment", media .. "LeatherButton", media .. "GreenButton"
+local serif = media .. "PT_Serif-Web-Bold.ttf"
+local ink, muted, cream = { .08, .05, .025 }, { .34, .22, .12 }, { 1, .94, .78 }
+local locale = GetLocale and GetLocale()
+if locale == "koKR" or locale == "zhCN" or locale == "zhTW" or locale == "jaJP" then
+    serif = STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF"
+end
 
 local function readable(value)
     return not (issecretvalue and issecretvalue(value))
@@ -234,13 +246,14 @@ local function updateTimer()
     local seconds = sessionElapsed()
     panel.timer:SetText(string.format("%s  %02d:%02d:%02d", activeSession() and "Running" or "Stopped",
         math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60))
+    panel.sessionButton.primary = not activeSession()
     panel.sessionButton:SetText(activeSession() and "Stop" or "Start")
 end
 
 local function font(parent, size, color)
     local label = parent:CreateFontString(nil, "OVERLAY")
-    label:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", size, "OUTLINE")
-    label:SetTextColor(unpack(color or { .91, .94, .97 }))
+    if label:SetFont(serif, size, "") == false then label:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", size, "") end
+    label:SetTextColor(unpack(color or ink))
     label:SetJustifyH("LEFT")
     return label
 end
@@ -251,48 +264,116 @@ local function rect(parent, layer, r, g, b, a)
     return texture
 end
 
+local function paintButton(control)
+    local enabled = control:IsEnabled()
+    local shade = enabled and (control.pressed and .76 or control.hovered and 1 or .96) or control.selected and 1 or .58
+    local artwork = (control.selected or control.primary and enabled) and green or leather
+    for _, texture in ipairs(control.skin) do
+        texture:SetTexture(artwork)
+        texture:SetVertexColor(shade, shade, shade, 1)
+    end
+    control.caption:SetTextColor(unpack((enabled or control.selected) and cream or { .78, .69, .51 }))
+end
+
 local function button(parent, title, width, height, x, y, callback)
-    local control = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+    local control = CreateFrame("Button", nil, parent)
     control:SetSize(width, height)
     control:SetPoint("TOPLEFT", x, y)
+    local cap = math.min(height * .32, width / 2)
+    local left = control:CreateTexture(nil, "BACKGROUND")
+    left:SetPoint("TOPLEFT"); left:SetPoint("BOTTOMLEFT"); left:SetWidth(cap); left:SetTexCoord(0, .045, 0, 1)
+    local right = control:CreateTexture(nil, "BACKGROUND")
+    right:SetPoint("TOPRIGHT"); right:SetPoint("BOTTOMRIGHT"); right:SetWidth(cap); right:SetTexCoord(.955, 1, 0, 1)
+    local middle = control:CreateTexture(nil, "BACKGROUND")
+    middle:SetPoint("TOPLEFT", left, "TOPRIGHT"); middle:SetPoint("BOTTOMRIGHT", right, "BOTTOMLEFT")
+    middle:SetTexCoord(.045, .955, 0, 1)
+    control.skin = { left, middle, right }
+    control.caption = font(control, 12, cream)
+    control.caption:SetDrawLayer("OVERLAY", 7)
+    control.caption:SetPoint("CENTER"); control.caption:SetSize(width - 6, height - 4)
+    control.caption:SetJustifyH("CENTER"); control.caption:SetJustifyV("MIDDLE"); control.caption:SetWordWrap(false)
+    function control:SetText(value)
+        self.caption:SetText(value); self.caption:Show(); paintButton(self)
+    end
     control:SetText(title)
+    control:SetScript("OnEnter", function(self) self.hovered = true; paintButton(self) end)
+    control:SetScript("OnLeave", function(self) self.hovered = false; self.pressed = false; paintButton(self) end)
+    control:SetScript("OnMouseDown", function(self) self.pressed = true; paintButton(self) end)
+    control:SetScript("OnMouseUp", function(self) self.pressed = false; paintButton(self) end)
+    control:SetScript("OnEnable", paintButton); control:SetScript("OnDisable", paintButton)
     control:SetScript("OnClick", callback)
     return control
 end
 
 local function headerControl(tooltip, handler)
-    local control = CreateFrame("Button", nil, panel, "BackdropTemplate")
-    control:SetSize(23, 23)
-    control:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 })
-    control:SetBackdropColor(.12, .065, .035, .96)
-    control:SetBackdropBorderColor(.58, .44, .24, .95)
-    control:SetScript("OnClick", handler)
+    local control = button(panel, "", 25, 25, 0, 0, handler)
+    control:ClearAllPoints()
     control:SetScript("OnEnter", function(self)
-        self:SetBackdropColor(.27, .15, .055, 1)
-        self:SetBackdropBorderColor(.96, .72, .31, 1)
+        self.hovered = true; paintButton(self)
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
         GameTooltip:SetText(type(tooltip) == "function" and tooltip() or tooltip)
         GameTooltip:Show()
     end)
     control:SetScript("OnLeave", function(self)
-        self:SetBackdropColor(.12, .065, .035, .96)
-        self:SetBackdropBorderColor(.58, .44, .24, .95)
+        self.hovered = false; self.pressed = false; paintButton(self)
         GameTooltip:Hide()
     end)
     return control
 end
 
+local function parchment(frame, shade)
+    frame:SetBackdrop({ bgFile = paper, edgeFile = "Interface\\Buttons\\WHITE8X8", edgeSize = 1 })
+    frame:SetBackdropColor(shade, shade * .97, shade * .91, 1)
+    frame:SetBackdropBorderColor(.60, .37, .14, 1)
+    local top = rect(frame, "BORDER", 1, .94, .76, .65)
+    top:SetPoint("TOPLEFT", 2, -2); top:SetPoint("TOPRIGHT", -2, -2); top:SetHeight(1)
+    local bottom = rect(frame, "BORDER", .36, .20, .07, .24)
+    bottom:SetPoint("BOTTOMLEFT", 2, 2); bottom:SetPoint("BOTTOMRIGHT", -2, 2); bottom:SetHeight(1)
+end
+
 local function profitColor(label, value)
-    if value == nil then label:SetTextColor(.65, .71, .78)
-    elseif value >= 0 then label:SetTextColor(.43, .94, .52)
-    else label:SetTextColor(1, .39, .35) end
+    if value == nil then label:SetTextColor(unpack(muted))
+    elseif value >= 0 then label:SetTextColor(.13, .34, .12)
+    else label:SetTextColor(.58, .10, .055) end
+end
+
+local function refreshHistory(summary, from, through, includes)
+    local history = panel.history
+    if not history:IsShown() then return end
+    local selected
+    for _, row in ipairs(summary.rows) do
+        if row.id == history.itemID then selected = row break end
+    end
+    if not selected then history:Hide(); return end
+    local entries = ns.PurchaseHistory(db, selected.id, from, through, includes)
+    local pages = math.max(1, math.ceil(#entries / HISTORY_ROWS))
+    history.page = math.max(1, math.min(history.page, pages))
+    history.icon:SetTexture(C_Item and safe(C_Item.GetItemIconByID, selected.id) or "Interface\\Icons\\INV_Misc_QuestionMark")
+    history.name:SetText(selected.name)
+    history.summary:SetText(periodNames[period] .. "  •  Bought " .. selected.bought .. "  •  Unsold " .. selected.openQty)
+    history.cost:SetText("Avg. paid " .. money(selected.average) .. "  •  Break-even " .. money(selected.breakEven) .. " each")
+    for i, row in ipairs(history.rows) do
+        local entry = entries[(history.page - 1) * HISTORY_ROWS + i]
+        row:SetShown(entry ~= nil)
+        if entry then
+            local record = entry.record
+            row.when:SetText(date("%b %d, %H:%M", record.at))
+            row.qty:SetText(record.qty)
+            row.each:SetText(money(record.cost / record.qty))
+            row.total:SetText(money(record.cost))
+        end
+    end
+    history.pageText:SetText(history.page .. " / " .. pages)
+    history.previous:SetEnabled(history.page > 1)
+    history.next:SetEnabled(history.page < pages)
 end
 
 refresh = function()
     if not panel or not db then return end
-    local prices, names = {}, {}
+    local prices, names, foundPrices = {}, {}, false
     local function price(id)
         if prices[id] == nil then prices[id] = marketPrice(id) or false end
+        if prices[id] then foundPrices = true end
         return prices[id] or nil
     end
     local function name(id)
@@ -301,7 +382,9 @@ refresh = function()
     end
     local lastRange = db.session[#db.session]
     local through = period == 1 and lastRange and lastRange.finish or nil
-    local summary = ns.Summarize(db, cutoff(), db.fee, price, name, through, period == 1 and sessionIncludes or nil)
+    local from = cutoff()
+    local includes = period == 1 and sessionIncludes or nil
+    local summary = ns.Summarize(db, from, db.fee, price, name, through, includes)
     local hasEstimate = summary.pricedCost > 0
     panel.spent:SetText(money(summary.spent))
     panel.bought:SetText(tostring(summary.bought))
@@ -321,64 +404,85 @@ refresh = function()
         panel.rates:SetText("Est/hr " .. money(estimatedRate) .. "    Real/hr " .. money(realizedRate))
     end
     panel.fee:SetText("AH cut: " .. db.fee .. "%")
-    for index, tab in ipairs(panel.tabs) do tab:SetEnabled(index ~= period) end
-    local pages = math.max(1, math.ceil(#summary.rows / ROWS))
+    for index, tab in ipairs(panel.tabs) do
+        tab.selected = index == period
+        tab:SetEnabled(index ~= period)
+        paintButton(tab)
+    end
+    local filtered = ns.FilterRows(summary.rows, query, stockFilters[stockIndex], sortKey, descending)
+    panel.stock:SetText(stockFilters[stockIndex])
+    panel.matchCount:SetText(#filtered .. (#filtered == 1 and " item" or " items"))
+    panel.recent.selected = sortKey == "last"; paintButton(panel.recent)
+    for _, heading in ipairs(panel.headings) do
+        local selected = sortKey == heading.key
+        heading.caption:SetText(heading.title .. (selected and (descending and " v" or " ^") or ""))
+        heading.caption:SetTextColor(unpack(selected and { .13, .34, .12 } or ink))
+    end
+    panel.checked:SetText(foundPrices and ("Estimates checked " .. date("%H:%M:%S", timestamp()))
+        or "Market estimates unavailable")
+    local pages = math.max(1, math.ceil(#filtered / ROWS))
     page = math.max(1, math.min(page, pages))
     panel.page:SetText(page .. " / " .. pages)
     panel.previous:SetEnabled(page > 1)
     panel.next:SetEnabled(page < pages)
     for index, row in ipairs(panel.rows) do
-        local data = summary.rows[(page - 1) * ROWS + index]
+        local data = filtered[(page - 1) * ROWS + index]
         row.itemID = data and data.id or nil
         if data then
+            local texture = C_Item and safe(C_Item.GetItemIconByID, data.id)
+            row.icon:SetTexture(texture or "Interface\\Icons\\INV_Misc_QuestionMark")
             row.name:SetText(data.name)
             row.bought:SetText(data.bought)
             row.open:SetText(data.openQty)
             row.average:SetText(money(data.average))
             row.market:SetText(money(data.market))
+            row.breakEven:SetText(money(data.breakEven))
             row.profit:SetText(data.openQty > 0 and money(data.estimated) or "—")
             profitColor(row.profit, data.openQty > 0 and data.estimated or nil)
             row:Show()
         else row:Hide() end
     end
-    panel.empty:SetShown(#summary.rows == 0)
+    panel.empty:SetText(#summary.rows == 0 and "No purchases in this period." or "No items match your search or filter.")
+    panel.empty:SetShown(#filtered == 0)
     local notes = {}
     if summary.unknownQty > 0 then notes[#notes + 1] = summary.unknownQty .. " units without market prices" end
     if summary.unmatchedSales > 0 then notes[#notes + 1] = summary.unmatchedSales .. " sales lacking full cost data" end
     if #notes == 0 then
         panel.note:SetText(Auctionator and "Auctionator price estimates • Open stock after AH cut" or "Install Auctionator for market price estimates")
     else panel.note:SetText(table.concat(notes, "  |  ")) end
+    refreshHistory(summary, from, through, includes)
 end
 
 local function applyLayout()
     local compact = db.compact == true
     local session = period == 1
     local offset = session and 0 or 40
-    panel:SetSize(compact and 375 or 660, (compact and 268 or 437) - offset)
+    panel:SetSize(compact and 375 or 660, (compact and 280 or 494) - offset)
     panel.sessionControls:SetShown(session)
     panel.compactButton.vertical:SetShown(compact)
+    if compact then panel.history:Hide() end
     local columns = compact and 2 or 4
-    local width = compact and 169 or 154
+    local width = compact and 166 or 152
     local index = 0
     for _, card in ipairs(panel.cards) do
         local show = not compact or card.key ~= "resale"
         card.frame:SetShown(show)
         if show then
             card.frame:ClearAllPoints()
-            card.frame:SetSize(width, 43)
-            card.frame:SetPoint("TOPLEFT", 15 + (index % columns) * (width + 5), -113 + offset - math.floor(index / columns) * 48)
+            card.frame:SetSize(width, 44)
+            card.frame:SetPoint("TOPLEFT", 18 + (index % columns) * (width + 6), -121 + offset - math.floor(index / columns) * 49)
             index = index + 1
         end
     end
     panel.ledger:ClearAllPoints()
-    panel.ledger:SetPoint("TOPLEFT", panel, "TOPLEFT", 0, -210 + offset)
+    panel.ledger:SetPoint("TOPLEFT", panel, "TOPLEFT", 0, -223 + offset)
     panel.ledger:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", 0, 0)
     panel.ledger:SetShown(not compact)
 end
 
 local function buildPanel()
     panel = CreateFrame("Frame", "SimpleFlipsPanel", UIParent, "BackdropTemplate")
-    panel:SetSize(660, 437)
+    panel:SetSize(660, 494)
     panel:SetPoint("CENTER", UIParent, "CENTER", db.x or 380, db.y or 0)
     panel:SetFrameStrata("DIALOG")
     panel:SetClampedToScreen(true)
@@ -392,55 +496,57 @@ local function buildPanel()
         local cx, cy = UIParent:GetCenter()
         if x and y and cx and cy then db.x, db.y = x - cx, y - cy end
     end)
-    panel:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", edgeSize = 15 })
-    panel:SetBackdropColor(.027, .042, .055, .98)
-    panel:SetBackdropBorderColor(.65, .48, .22, 1)
-    local title = font(panel, 21, { 1, .76, .30 })
-    title:SetPoint("TOPLEFT", 15, -11)
+    local cover = panel:CreateTexture(nil, "BACKGROUND")
+    cover:SetTexture(media .. "Journal"); cover:SetAllPoints()
+    local title = font(panel, 22)
+    title:SetPoint("TOPLEFT", 28, -19)
     title:SetText("SimpleFlips")
     local close = headerControl("Close", function() panel:Hide() end)
-    close:SetPoint("TOPRIGHT", -7, -8)
-    local closeIcon = font(close, 17, { 1, .77, .32 })
-    closeIcon:SetPoint("CENTER", 0, 0)
-    closeIcon:SetText("X")
+    close:SetPoint("TOPRIGHT", -18, -15)
+    for _, angle in ipairs({ math.pi / 4, -math.pi / 4 }) do
+        local stroke = rect(close, "OVERLAY", cream[1], cream[2], cream[3], 1)
+        stroke:SetSize(2, 14); stroke:SetPoint("CENTER"); stroke:SetRotation(angle)
+    end
     panel.compactButton = headerControl(function() return db.compact and "Expand" or "Minimize" end, function()
         db.compact = not db.compact
         applyLayout()
         refresh()
     end)
     panel.compactButton:SetPoint("RIGHT", close, "LEFT", -4, 0)
-    local horizontal = rect(panel.compactButton, "OVERLAY", 1, .77, .32, 1)
+    local horizontal = rect(panel.compactButton, "OVERLAY", cream[1], cream[2], cream[3], 1)
     horizontal:SetSize(11, 2)
     horizontal:SetPoint("CENTER")
-    panel.compactButton.vertical = rect(panel.compactButton, "OVERLAY", 1, .77, .32, 1)
+    panel.compactButton.vertical = rect(panel.compactButton, "OVERLAY", cream[1], cream[2], cream[3], 1)
     panel.compactButton.vertical:SetSize(2, 11)
     panel.compactButton.vertical:SetPoint("CENTER")
-    panel.fee = button(panel, "AH cut: 5%", 100, 23, 504, -13, function()
+    panel.fee = button(panel, "AH cut: 5%", 100, 25, 504, -15, function()
         db.fee = db.fee == 5 and 15 or 5
         refresh()
     end)
     panel.fee:ClearAllPoints()
     panel.fee:SetPoint("RIGHT", panel.compactButton, "LEFT", -8, 0)
     panel.fee:SetScript("OnEnter", function(self)
+        self.hovered = true; paintButton(self)
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
         GameTooltip:SetText("Estimated resale fee")
         GameTooltip:AddLine("Click to switch between faction (5%) and neutral (15%).", 1, 1, 1, true)
         GameTooltip:Show()
     end)
-    panel.fee:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    panel.fee:SetScript("OnLeave", function(self) self.hovered = false; self.pressed = false; paintButton(self); GameTooltip:Hide() end)
     panel.tabs = {}
     for index, label in ipairs({ "Session", "Today", "Lifetime" }) do
-        panel.tabs[index] = button(panel, label, 90, 25, 15 + (index - 1) * 96, -45, function()
+        panel.tabs[index] = button(panel, label, 90, 25, 18 + (index - 1) * 96, -49, function()
             period, page = index, 1
             db.period = index
+            panel.history:Hide()
             applyLayout()
             refresh()
         end)
     end
     panel.sessionControls = CreateFrame("Frame", nil, panel)
     panel.sessionControls:SetAllPoints(panel)
-    panel.timer = font(panel.sessionControls, 12, { .87, .91, .96 })
-    panel.timer:SetPoint("TOPLEFT", 16, -79)
+    panel.timer = font(panel.sessionControls, 13)
+    panel.timer:SetPoint("TOPLEFT", 19, -85)
     panel.sessionButton = button(panel.sessionControls, "Start", 62, 23, 0, 0, function()
         if activeSession() then stopSession()
         else db.session[#db.session + 1] = { start = timestamp(), firstRecord = #db.records + 1 } end
@@ -448,7 +554,7 @@ local function buildPanel()
         refresh()
     end)
     panel.sessionButton:ClearAllPoints()
-    panel.sessionButton:SetPoint("TOPRIGHT", -86, -73)
+    panel.sessionButton:SetPoint("TOPRIGHT", -88, -80)
     local reset = button(panel.sessionControls, "Reset", 62, 23, 0, 0, function()
         local running = activeSession()
         db.session = running and { { start = timestamp(), firstRecord = #db.records + 1 } } or {}
@@ -456,10 +562,10 @@ local function buildPanel()
         refresh()
     end)
     reset:ClearAllPoints()
-    reset:SetPoint("TOPRIGHT", -17, -73)
-    panel.rates = font(panel.sessionControls, 11, { .69, .80, .88 })
-    panel.rates:SetPoint("TOPLEFT", 16, -98)
-    panel.rates:SetWidth(343)
+    reset:SetPoint("TOPRIGHT", -19, -80)
+    panel.rates = font(panel.sessionControls, 11, muted)
+    panel.rates:SetPoint("TOPLEFT", 19, -105)
+    panel.rates:SetWidth(337)
     panel.rates:SetWordWrap(false)
 
     local metrics = { { "spent", "Total spent" }, { "bought", "Items bought" },
@@ -467,14 +573,13 @@ local function buildPanel()
         { "roi", "Est. return" }, { "held", "Open cost" }, { "resale", "Est. net resale" } }
     panel.cards = {}
     for _, metric in ipairs(metrics) do
-        local card = CreateFrame("Frame", nil, panel)
+        local card = CreateFrame("Frame", nil, panel, "BackdropTemplate")
         panel.cards[#panel.cards + 1] = { key = metric[1], frame = card }
-        local background = rect(card, "BACKGROUND", .075, .095, .13, .95)
-        background:SetAllPoints()
-        local key = font(card, 10, { .68, .74, .81 })
+        parchment(card, .95)
+        local key = font(card, 11, muted)
         key:SetPoint("TOPLEFT", 10, -6)
         key:SetText(metric[2])
-        local value = font(card, 16, { 1, .80, .38 })
+        local value = font(card, 17)
         value:SetPoint("TOPLEFT", 10, -20)
         panel[metric[1]] = value
         if metric[1] == "realized" then
@@ -490,32 +595,87 @@ local function buildPanel()
     end
     panel.ledger = CreateFrame("Frame", nil, panel)
     local ledger = panel.ledger
-    local line = rect(ledger, "ARTWORK", .67, .48, .23, .65)
-    line:SetPoint("TOPLEFT", 15, 0)
-    line:SetSize(630, 1)
-    local columns = { { "name", "Purchased item", 22, 183 }, { "bought", "Bought", 211, 56 },
-        { "open", "Open", 272, 54 }, { "average", "Avg. paid", 329, 91 },
-        { "market", "Market", 423, 95 }, { "profit", "Est. profit", 522, 116 } }
+    local search = CreateFrame("EditBox", nil, ledger, "BackdropTemplate")
+    search:SetPoint("TOPLEFT", 18, -3); search:SetSize(245, 25)
+    parchment(search, 1)
+    if search:SetFont(serif, 12, "") == false then search:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", 12, "") end
+    search:SetTextColor(unpack(ink)); search:SetTextInsets(7, 7, 0, 0); search:SetAutoFocus(false); search:SetMaxLetters(80)
+    local placeholder = font(search, 12, muted)
+    placeholder:SetPoint("LEFT", 7, 0); placeholder:SetText("Search items...")
+    search:SetScript("OnTextChanged", function(self, userInput)
+        placeholder:SetShown(self:GetText() == "" and not self:HasFocus())
+        if userInput then query, page = self:GetText():lower(), 1; refresh() end
+    end)
+    search:SetScript("OnEditFocusGained", function() placeholder:Hide() end)
+    search:SetScript("OnEditFocusLost", function(self) placeholder:SetShown(self:GetText() == "") end)
+    search:SetScript("OnEscapePressed", search.ClearFocus); search:SetScript("OnEnterPressed", search.ClearFocus)
+    panel.stock = button(ledger, stockFilters[1], 120, 25, 270, -3, function()
+        stockIndex, page = stockIndex % #stockFilters + 1, 1
+        refresh()
+    end)
+    panel.stock:SetScript("OnEnter", function(self)
+        self.hovered = true; paintButton(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:SetText("Filter purchases")
+        GameTooltip:AddLine("Unsold items have remaining stock. Sold items include partially sold purchases.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    panel.stock:SetScript("OnLeave", function(self) self.hovered = false; paintButton(self); GameTooltip:Hide() end)
+    panel.recent = button(ledger, "Recent first", 108, 25, 397, -3, function()
+        sortKey, descending, page = "last", true, 1
+        refresh()
+    end)
+    panel.matchCount = font(ledger, 12, muted)
+    panel.matchCount:SetPoint("TOPLEFT", 518, -8); panel.matchCount:SetSize(124, 16); panel.matchCount:SetJustifyH("RIGHT")
+    local columns = { { "name", "Purchased item", 44, 130, "name" }, { "bought", "Bought", 174, 52, "bought" },
+        { "open", "Unsold", 229, 52, "openQty" }, { "average", "Avg. paid", 285, 78, "average" },
+        { "market", "Market ea.", 367, 83, "market" }, { "breakEven", "Break-even", 454, 88, "breakEven" },
+        { "profit", "Est. profit", 546, 92, "estimated" } }
+    local tableHeader = CreateFrame("Frame", nil, ledger, "BackdropTemplate")
+    tableHeader:SetPoint("TOPLEFT", 18, -36)
+    tableHeader:SetSize(624, 23)
+    parchment(tableHeader, .83)
+    panel.headings = {}
     for _, column in ipairs(columns) do
-        local label = font(ledger, 11, { .75, .79, .85 })
-        label:SetPoint("TOPLEFT", column[3], -10)
-        label:SetWidth(column[4])
-        label:SetText(column[2])
+        local heading = CreateFrame("Button", nil, tableHeader)
+        heading:SetPoint("LEFT", tableHeader, "LEFT", column[1] == "name" and 7 or column[3] - 18, 0)
+        heading:SetSize(column[1] == "name" and 147 or column[4], 21)
+        heading.key, heading.title = column[5], column[2]
+        heading.caption = font(heading, 11, ink)
+        heading.caption:SetAllPoints(); heading.caption:SetJustifyV("MIDDLE")
+        heading.caption:SetWordWrap(false)
+        if column[1] ~= "name" then heading.caption:SetJustifyH("RIGHT") end
+        heading.caption:SetText(column[2])
+        heading:SetScript("OnClick", function(self)
+            if sortKey == self.key then descending = not descending
+            else sortKey, descending = self.key, self.key ~= "name" end
+            page = 1
+            refresh()
+        end)
+        heading:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP"); GameTooltip:SetText("Sort by " .. self.title)
+            if self.key == "breakEven" then GameTooltip:AddLine("Minimum resale price per unsold item to cover its remaining cost and Auction House cut.", 1, 1, 1, true) end
+            GameTooltip:Show()
+        end)
+        heading:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        panel.headings[#panel.headings + 1] = heading
     end
     panel.rows = {}
     for index = 1, ROWS do
-        local y = -30 - (index - 1) * 25
-        local row = CreateFrame("Frame", nil, ledger)
-        row:SetSize(630, 24)
-        row:SetPoint("TOPLEFT", 15, y)
-        local background = rect(row, "BACKGROUND", .07, .09, .12, index % 2 == 1 and .8 or .38)
-        background:SetAllPoints()
+        local y = -62 - (index - 1) * 28
+        local row = CreateFrame("Button", nil, ledger, "BackdropTemplate")
+        row:SetSize(624, 26)
+        row:SetPoint("TOPLEFT", 18, y)
+        parchment(row, index % 2 == 1 and .94 or 1)
+        row.icon = row:CreateTexture(nil, "ARTWORK")
+        row.icon:SetSize(18, 18); row.icon:SetPoint("LEFT", 5, 0); row.icon:SetTexCoord(.07, .93, .07, .93)
         for _, column in ipairs(columns) do
             local label = font(row, 11)
-            label:SetPoint("LEFT", row, "LEFT", column[3] - 15, 0)
+            label:SetPoint("LEFT", row, "LEFT", column[3] - 18, 0)
             label:SetWidth(column[4])
             label:SetWordWrap(false)
             label:SetMaxLines(1)
+            if column[1] ~= "name" then label:SetJustifyH("RIGHT") end
             row[column[1]] = label
         end
         row:EnableMouse(true)
@@ -523,23 +683,86 @@ local function buildPanel()
             if not self.itemID then return end
             GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
             if GameTooltip.SetItemByID then GameTooltip:SetItemByID(self.itemID) end
+            GameTooltip:AddLine("Click to view purchase history.", 1, .83, .45, true)
             GameTooltip:Show()
         end)
         row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        row:SetScript("OnClick", function(self)
+            if not self.itemID then return end
+            GameTooltip:Hide()
+            panel.history.itemID, panel.history.page = self.itemID, 1
+            panel.history:Show()
+            refresh()
+        end)
         panel.rows[index] = row
     end
-    panel.empty = font(ledger, 13, { .65, .72, .79 })
-    panel.empty:SetPoint("TOP", 0, -76)
+    panel.empty = font(ledger, 13, muted)
+    panel.empty:SetPoint("TOP", 0, -109)
     panel.empty:SetText("No purchases in this period. Visit the Auction House or mailbox.")
-    panel.note = font(ledger, 10, { .65, .72, .79 })
-    panel.note:SetPoint("TOPLEFT", 17, -164)
-    panel.note:SetWidth(630)
+    panel.note = font(ledger, 11, muted)
+    panel.note:SetPoint("TOPLEFT", 19, -210)
+    panel.note:SetWidth(622)
     panel.note:SetWordWrap(false)
-    panel.previous = button(ledger, "<", 38, 24, 15, -185, function() page = page - 1 refresh() end)
-    panel.next = button(ledger, ">", 38, 24, 123, -185, function() page = page + 1 refresh() end)
+    panel.previous = button(ledger, "<", 38, 24, 18, -231, function() page = page - 1 refresh() end)
+    panel.next = button(ledger, ">", 38, 24, 123, -231, function() page = page + 1 refresh() end)
     panel.page = font(ledger, 11)
-    panel.page:SetPoint("TOPLEFT", 67, -192)
-    button(ledger, "Refresh prices", 124, 24, 521, -185, refresh)
+    panel.page:SetPoint("TOPLEFT", 67, -238)
+    panel.page:SetWidth(49); panel.page:SetJustifyH("CENTER")
+    panel.checked = font(ledger, 11, muted)
+    panel.checked:SetPoint("TOPLEFT", 174, -238); panel.checked:SetWidth(335); panel.checked:SetJustifyH("CENTER")
+    local priceButton = button(ledger, "Refresh prices", 124, 24, 518, -231, refresh)
+    priceButton:SetScript("OnEnter", function(self)
+        self.hovered = true; paintButton(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP"); GameTooltip:SetText("Refresh market estimates")
+        GameTooltip:AddLine("Reads Auctionator's saved market estimates. Scan with Auctionator to update its underlying prices.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    priceButton:SetScript("OnLeave", function(self) self.hovered = false; paintButton(self); GameTooltip:Hide() end)
+
+    local history = CreateFrame("Frame", nil, panel)
+    panel.history = history
+    history:SetSize(540, 327); history:SetPoint("CENTER", panel, "CENTER")
+    history:SetFrameStrata("FULLSCREEN_DIALOG"); history:EnableMouse(true)
+    local historyCover = history:CreateTexture(nil, "BACKGROUND")
+    historyCover:SetTexture(media .. "Journal"); historyCover:SetAllPoints()
+    button(history, "X", 25, 25, 496, -15, function() history:Hide() end)
+    history.icon = history:CreateTexture(nil, "ARTWORK")
+    history.icon:SetSize(42, 42); history.icon:SetPoint("TOPLEFT", 23, -23); history.icon:SetTexCoord(.07, .93, .07, .93)
+    history.name = font(history, 20)
+    history.name:SetPoint("TOPLEFT", 76, -20); history.name:SetSize(410, 25); history.name:SetWordWrap(false)
+    history.summary = font(history, 12)
+    history.summary:SetPoint("TOPLEFT", 76, -46); history.summary:SetWidth(410)
+    history.cost = font(history, 12, muted)
+    history.cost:SetPoint("TOPLEFT", 23, -72); history.cost:SetWidth(494)
+    local historyHeader = CreateFrame("Frame", nil, history, "BackdropTemplate")
+    historyHeader:SetPoint("TOPLEFT", 21, -94); historyHeader:SetSize(498, 22); parchment(historyHeader, .83)
+    local historyColumns = { { "when", "Purchased", 7, 172 }, { "qty", "Qty", 181, 58 },
+        { "each", "Price each", 245, 113 }, { "total", "Total paid", 364, 126 } }
+    for _, column in ipairs(historyColumns) do
+        local label = font(historyHeader, 11)
+        label:SetPoint("LEFT", column[3], 0); label:SetSize(column[4], 20)
+        if column[1] ~= "when" then label:SetJustifyH("RIGHT") end
+        label:SetText(column[2])
+    end
+    history.rows = {}
+    for index = 1, HISTORY_ROWS do
+        local row = CreateFrame("Frame", nil, history, "BackdropTemplate")
+        row:SetPoint("TOPLEFT", 21, -119 - (index - 1) * 25); row:SetSize(498, 23)
+        parchment(row, index % 2 == 1 and .94 or 1)
+        for _, column in ipairs(historyColumns) do
+            local label = font(row, 11)
+            label:SetPoint("LEFT", column[3], 0); label:SetSize(column[4], 21)
+            if column[1] ~= "when" then label:SetJustifyH("RIGHT") end
+            row[column[1]] = label
+        end
+        history.rows[index] = row
+    end
+    history.previous = button(history, "<", 38, 24, 23, -283, function() history.page = history.page - 1; refresh() end)
+    history.next = button(history, ">", 38, 24, 128, -283, function() history.page = history.page + 1; refresh() end)
+    history.pageText = font(history, 12)
+    history.pageText:SetPoint("TOPLEFT", 66, -290); history.pageText:SetWidth(58); history.pageText:SetJustifyH("CENTER")
+    button(history, "Back to ledger", 130, 24, 385, -283, function() history:Hide() end)
+    history:Hide()
     applyLayout()
     panel:Hide()
     panel:SetScript("OnShow", refresh)

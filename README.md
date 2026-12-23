@@ -1,5 +1,12 @@
 # SimpleFlips
 
-Track Auction House purchases, costs, estimated resale profit and confirmed sale revenue. View session, today or lifetime totals, and use compact mode to keep your ledger nearby. Auctionator supplies optional market prices. Open with /sflips or /simpleflips.
+Keep track of your Auction House flips in World of Warcraft Forever. See what you bought, how much you spent, what remains unsold and how much you could make after the Auction House cut.
 
-Designed for World of Warcraft Forever 1.60.1. Estimates depend on available market prices and sale matching.
+- Session, Today and Lifetime totals, with a start/stop session timer and gold-per-hour estimates.
+- Parchment ledger and compact mode.
+- Search purchases, filter unsold or sold items, and click column headings to sort.
+- See your average purchase price, estimated market price, break-even price and potential profit.
+- Click an item for its individual purchase history.
+- Estimate resale values using Auctionator and reconcile matched sale invoices from your mailbox for realized profit.
+
+Open with `/sflips` or `/simpleflips`. Auctionator is optional and supplies saved market price estimates. SimpleFlips calculates confirmed profit from auction sale mail where it can match recorded purchase costs. Designed for WoW Forever 1.60.1.
