@@ -3,7 +3,7 @@ local AH = C_AuctionHouse
 local db, panel
 local events = CreateFrame("Frame")
 local quote, commodityOrder, itemOrders, searchCache = nil, nil, {}, {}
-local mailboxOpen, mailRetry = false, false
+local mailboxOpen, mailRetry = false, 0
 local period, page = 3, 1
 local ROWS = 5
 local query, stockIndex, sortKey, descending = "", 1, "last", true
@@ -43,14 +43,32 @@ local function itemName(id)
     if type(name) == "string" and name ~= "" then return name end
 end
 
-local function marketPrice(id)
-    local api = Auctionator and Auctionator.API and Auctionator.API.v1
-    local price = safe(api and api.GetAuctionPriceByItemID, addon, id)
-    if positive(price) then return price end
+local market = ns.Market
+local scanMessage, scanning
+local function scanPurchases(automatic)
+    if automatic and scanning then return end
+    -- Scan the whole purchase ledger once per item, including mailed, listed
+    -- and sold stock. The display filters only affect the visible rows.
+    local ids, seen = {}, {}
+    for _, record in ipairs(db.records) do
+        if record.kind == "buy" and positive(record.id) and not seen[record.id] then
+            ids[#ids+1] = record.id
+            seen[record.id] = true
+        end
+    end
+    if automatic and #ids == 0 then
+        scanMessage = nil
+        return refresh()
+    end
+    market.scan(ids, function(busy, message)
+        scanning, scanMessage = busy, message
+        panel.priceButton:SetText(busy and "Stop scan" or "Refresh prices")
+        refresh()
+    end)
 end
 
 local function money(copper)
-    if copper == nil then return "—" end
+    if copper == nil then return "â€”" end
     local sign = copper < 0 and "-" or ""
     copper = math.floor(math.abs(copper) + .5)
     local gold, silver, change = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
@@ -67,7 +85,7 @@ local function recordConfirmed(id, quantity, cost)
     if not db or not positive(id) or not positive(quantity) or not positive(cost) then return end
     local name = itemName(id) or ("Item #" .. id)
     if ns.AddPurchase(db, id, name, quantity, cost, timestamp(), true) then
-        announce("Bought " .. quantity .. " × " .. name .. " for " .. money(cost))
+        announce("Bought " .. quantity .. " Ã— " .. name .. " for " .. money(cost))
         refresh()
     end
 end
@@ -130,7 +148,9 @@ local function invoiceAt(index, now)
     if not readable(bid) or not readable(buyout) or not readable(deposit) or not readable(fee) or not readable(count) then return end
     bid, buyout, deposit, fee = tonumber(bid) or 0, tonumber(buyout) or 0, tonumber(deposit) or 0, tonumber(fee) or 0
     local expiry = math.floor(now + daysLeft * 86400 + .5)
-    local arrived = math.min(now, expiry - 30 * 86400)
+    -- Seller mail has no reliable sale timestamp. Recognize payouts when
+    -- first seen, even if mail delivery crossed a session or midnight.
+    local arrived = kind == "seller" and now or math.min(now, expiry - 30 * 86400)
     local id, quantity, cost, proceeds
     if kind == "buyer" then
         local attachmentCount = 0
@@ -147,7 +167,8 @@ local function invoiceAt(index, now)
         if not positive(quantity) or not positive(cost) then return end
     else
         if attachedMoney <= 0 then return end -- sale-pending mail is not revenue
-        quantity = positive(count) and count or tonumber(subject:match("%((%d+)%)")) or 0
+        local stack = tonumber(subject:match("%((%d+)%)%s*$") or subject:match("[xX](%d+)%s*$"))
+        quantity = positive(count) and count or stack or 1
         proceeds = math.max(0, attachedMoney - deposit)
     end
     -- The partner and attachment count can change as the inbox loads or a
@@ -194,13 +215,15 @@ end
 
 local function checkMailbox()
     scanMailbox()
-    if not mailRetry and C_Timer then
-        mailRetry = true
-        C_Timer.After(.55, function()
-            mailRetry = false
-            if mailboxOpen then scanMailbox() end
-        end)
+    if not C_Timer or mailRetry ~= 0 then return end
+    local function retry()
+        if mailboxOpen then scanMailbox() end
+        mailRetry = mailRetry - 1
     end
+    mailRetry = 3
+    C_Timer.After(.25, retry)
+    C_Timer.After(1, retry)
+    C_Timer.After(3, retry)
 end
 
 local function cutoff()
@@ -340,22 +363,42 @@ end
 local function refreshHistory(summary, from, through, includes)
     local history = panel.history
     if not history:IsShown() then return end
-    local selected
-    for _, row in ipairs(summary.rows) do
-        if row.id == history.itemID then selected = row break end
+    local sales = history.showSales
+    history.icon:SetShown(not sales)
+    history.headers.when:SetText(sales and "Sold item" or "Purchased")
+    history.headers.each:SetText(sales and "Net payout" or "Price each")
+    history.headers.total:SetText(sales and "Flip profit" or "Total paid")
+    local entries
+    if sales then
+        entries = summary.sales
+        history.name:SetText("Auction payouts")
+        history.summary:SetText(periodNames[period] .. "  |  " .. summary.matchedQty .. " units matched  |  " .. summary.unmatchedSales .. " incomplete sales")
+        history.cost:SetText(#entries == 0 and "Open your mailbox before collecting auction payouts." or
+            ("Matched net " .. money(summary.received) .. "  -  Cost " .. money(summary.realizedCost) .. "  =  " .. money(summary.realized)))
+    else
+        local selected
+        for _, row in ipairs(summary.rows) do
+            if row.id == history.itemID then selected = row break end
+        end
+        if not selected then history:Hide(); return end
+        entries = ns.PurchaseHistory(db, selected.id, from, through, includes)
+        history.icon:SetTexture(C_Item and safe(C_Item.GetItemIconByID, selected.id) or "Interface\\Icons\\INV_Misc_QuestionMark")
+        history.name:SetText(selected.name)
+        history.summary:SetText(periodNames[period] .. "  â€¢  Bought " .. selected.bought .. "  â€¢  Unsold " .. selected.openQty)
+        history.cost:SetText("Avg. paid " .. money(selected.average) .. "  â€¢  Break-even " .. money(selected.breakEven) .. " each")
     end
-    if not selected then history:Hide(); return end
-    local entries = ns.PurchaseHistory(db, selected.id, from, through, includes)
     local pages = math.max(1, math.ceil(#entries / HISTORY_ROWS))
     history.page = math.max(1, math.min(history.page, pages))
-    history.icon:SetTexture(C_Item and safe(C_Item.GetItemIconByID, selected.id) or "Interface\\Icons\\INV_Misc_QuestionMark")
-    history.name:SetText(selected.name)
-    history.summary:SetText(periodNames[period] .. "  •  Bought " .. selected.bought .. "  •  Unsold " .. selected.openQty)
-    history.cost:SetText("Avg. paid " .. money(selected.average) .. "  •  Break-even " .. money(selected.breakEven) .. " each")
     for i, row in ipairs(history.rows) do
         local entry = entries[(history.page - 1) * HISTORY_ROWS + i]
+        row.sale = sales and entry or nil
         row:SetShown(entry ~= nil)
-        if entry then
+        if row.sale then
+            row.when:SetText(entry.name)
+            row.qty:SetText(entry.qty > 0 and entry.qty or "?")
+            row.each:SetText(money(entry.payout))
+            row.total:SetText(entry.matched == 0 and "Unmatched" or money(entry.profit) .. (entry.reason and "*" or ""))
+        elseif entry then
             local record = entry.record
             row.when:SetText(date("%b %d, %H:%M", record.at))
             row.qty:SetText(record.qty)
@@ -372,7 +415,7 @@ refresh = function()
     if not panel or not db then return end
     local prices, names, foundPrices = {}, {}, false
     local function price(id)
-        if prices[id] == nil then prices[id] = marketPrice(id) or false end
+        if prices[id] == nil then prices[id] = market.price(id) or false end
         if prices[id] then foundPrices = true end
         return prices[id] or nil
     end
@@ -392,7 +435,7 @@ refresh = function()
     panel.resale:SetText(money(hasEstimate and summary.resale or nil))
     panel.estimated:SetText(money(hasEstimate and summary.estimated or nil))
     panel.realized:SetText(money(summary.realizedCost > 0 and summary.realized or nil))
-    panel.roi:SetText(summary.roi and string.format("%.1f%%", summary.roi) or "—")
+    panel.roi:SetText(summary.roi and string.format("%.1f%%", summary.roi) or "â€”")
     profitColor(panel.estimated, hasEstimate and summary.estimated or nil)
     profitColor(panel.realized, summary.realizedCost > 0 and summary.realized or nil)
     profitColor(panel.roi, summary.roi)
@@ -418,8 +461,7 @@ refresh = function()
         heading.caption:SetText(heading.title .. (selected and (descending and " v" or " ^") or ""))
         heading.caption:SetTextColor(unpack(selected and { .13, .34, .12 } or ink))
     end
-    panel.checked:SetText(foundPrices and ("Estimates checked " .. date("%H:%M:%S", timestamp()))
-        or "Market estimates unavailable")
+    panel.checked:SetText(scanMessage or (foundPrices and "Hover an item for scan details" or "Open the AH to price your purchases"))
     local pages = math.max(1, math.ceil(#filtered / ROWS))
     page = math.max(1, math.min(page, pages))
     panel.page:SetText(page .. " / " .. pages)
@@ -437,7 +479,7 @@ refresh = function()
             row.average:SetText(money(data.average))
             row.market:SetText(money(data.market))
             row.breakEven:SetText(money(data.breakEven))
-            row.profit:SetText(data.openQty > 0 and money(data.estimated) or "—")
+            row.profit:SetText(data.openQty > 0 and money(data.estimated) or "â€”")
             profitColor(row.profit, data.openQty > 0 and data.estimated or nil)
             row:Show()
         else row:Hide() end
@@ -445,11 +487,12 @@ refresh = function()
     panel.empty:SetText(#summary.rows == 0 and "No purchases in this period." or "No items match your search or filter.")
     panel.empty:SetShown(#filtered == 0)
     local notes = {}
+    if period == 1 and not activeSession() then notes[#notes + 1] = "Stopped - check Lifetime for all payouts"
+    elseif #summary.sales == 0 then notes[#notes + 1] = "Open mailbox before collecting payouts"
+    else notes[#notes + 1] = "Click Realized profit for sales" end
     if summary.unknownQty > 0 then notes[#notes + 1] = summary.unknownQty .. " units without market prices" end
     if summary.unmatchedSales > 0 then notes[#notes + 1] = summary.unmatchedSales .. " sales lacking full cost data" end
-    if #notes == 0 then
-        panel.note:SetText(Auctionator and "Auctionator price estimates • Open stock after AH cut" or "Install Auctionator for market price estimates")
-    else panel.note:SetText(table.concat(notes, "  |  ")) end
+    panel.note:SetText(table.concat(notes, "  |  "))
     refreshHistory(summary, from, through, includes)
 end
 
@@ -457,7 +500,7 @@ local function applyLayout()
     local compact = db.compact == true
     local session = period == 1
     local offset = session and 0 or 40
-    panel:SetSize(compact and 375 or 660, (compact and 280 or 494) - offset)
+    panel:SetSize(compact and 375 or 660, (compact and 293 or 509) - offset)
     panel.sessionControls:SetShown(session)
     panel.compactButton.vertical:SetShown(compact)
     if compact then panel.history:Hide() end
@@ -482,7 +525,7 @@ end
 
 local function buildPanel()
     panel = CreateFrame("Frame", "SimpleFlipsPanel", UIParent, "BackdropTemplate")
-    panel:SetSize(660, 494)
+    panel:SetSize(660, 509)
     panel:SetPoint("CENTER", UIParent, "CENTER", db.x or 380, db.y or 0)
     panel:SetFrameStrata("DIALOG")
     panel:SetClampedToScreen(true)
@@ -499,10 +542,10 @@ local function buildPanel()
     local cover = panel:CreateTexture(nil, "BACKGROUND")
     cover:SetTexture(media .. "Journal"); cover:SetAllPoints()
     local title = font(panel, 22)
-    title:SetPoint("TOPLEFT", 28, -19)
+    title:SetPoint("TOPLEFT", 41, -22)
     title:SetText("SimpleFlips")
     local close = headerControl("Close", function() panel:Hide() end)
-    close:SetPoint("TOPRIGHT", -18, -15)
+    close:SetPoint("TOPRIGHT", -37, -21)
     for _, angle in ipairs({ math.pi / 4, -math.pi / 4 }) do
         local stroke = rect(close, "OVERLAY", cream[1], cream[2], cream[3], 1)
         stroke:SetSize(2, 14); stroke:SetPoint("CENTER"); stroke:SetRotation(angle)
@@ -535,7 +578,7 @@ local function buildPanel()
     panel.fee:SetScript("OnLeave", function(self) self.hovered = false; self.pressed = false; paintButton(self); GameTooltip:Hide() end)
     panel.tabs = {}
     for index, label in ipairs({ "Session", "Today", "Lifetime" }) do
-        panel.tabs[index] = button(panel, label, 90, 25, 18 + (index - 1) * 96, -49, function()
+        panel.tabs[index] = button(panel, label, 90, 25, 24 + (index - 1) * 96, -50, function()
             period, page = index, 1
             db.period = index
             panel.history:Hide()
@@ -584,9 +627,17 @@ local function buildPanel()
         panel[metric[1]] = value
         if metric[1] == "realized" then
             card:EnableMouse(true)
+            card:SetScript("OnMouseUp", function(_, mouse)
+                if mouse ~= "LeftButton" then return end
+                GameTooltip:Hide()
+                panel.history.showSales, panel.history.page = true, 1
+                panel.history:Show()
+                refresh()
+            end)
             card:SetScript("OnEnter", function(self)
                 GameTooltip:SetOwner(self, "ANCHOR_TOP")
-                GameTooltip:SetText("Realized profit")
+                GameTooltip:SetText("Click for auction payouts")
+                GameTooltip:AddLine("Open your mailbox before collecting gold. Payouts count when first seen. Check Lifetime for sales outside the timer.", 1, .82, .4, true)
                 GameTooltip:AddLine("Successful auction sale mail, less returned deposits and recorded purchase costs. Sales without a matching purchase cost are excluded.", 1, 1, 1, true)
                 GameTooltip:Show()
             end)
@@ -629,7 +680,7 @@ local function buildPanel()
     panel.matchCount:SetPoint("TOPLEFT", 518, -8); panel.matchCount:SetSize(124, 16); panel.matchCount:SetJustifyH("RIGHT")
     local columns = { { "name", "Purchased item", 44, 130, "name" }, { "bought", "Bought", 174, 52, "bought" },
         { "open", "Unsold", 229, 52, "openQty" }, { "average", "Avg. paid", 285, 78, "average" },
-        { "market", "Market ea.", 367, 83, "market" }, { "breakEven", "Break-even", 454, 88, "breakEven" },
+        { "market", "Typical ea.", 367, 83, "market" }, { "breakEven", "Break-even", 454, 88, "breakEven" },
         { "profit", "Est. profit", 546, 92, "estimated" } }
     local tableHeader = CreateFrame("Frame", nil, ledger, "BackdropTemplate")
     tableHeader:SetPoint("TOPLEFT", 18, -36)
@@ -683,6 +734,7 @@ local function buildPanel()
             if not self.itemID then return end
             GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
             if GameTooltip.SetItemByID then GameTooltip:SetItemByID(self.itemID) end
+            GameTooltip:AddLine(market.details(self.itemID, money), 1, .83, .45, true)
             GameTooltip:AddLine("Click to view purchase history.", 1, .83, .45, true)
             GameTooltip:Show()
         end)
@@ -690,6 +742,7 @@ local function buildPanel()
         row:SetScript("OnClick", function(self)
             if not self.itemID then return end
             GameTooltip:Hide()
+            panel.history.showSales = false
             panel.history.itemID, panel.history.page = self.itemID, 1
             panel.history:Show()
             refresh()
@@ -703,43 +756,46 @@ local function buildPanel()
     panel.note:SetPoint("TOPLEFT", 19, -210)
     panel.note:SetWidth(622)
     panel.note:SetWordWrap(false)
-    panel.previous = button(ledger, "<", 38, 24, 18, -231, function() page = page - 1 refresh() end)
-    panel.next = button(ledger, ">", 38, 24, 123, -231, function() page = page + 1 refresh() end)
+    panel.previous = button(ledger, "<", 38, 24, 42, -228, function() page = page - 1 refresh() end)
+    panel.next = button(ledger, ">", 38, 24, 147, -228, function() page = page + 1 refresh() end)
     panel.page = font(ledger, 11)
-    panel.page:SetPoint("TOPLEFT", 67, -238)
+    panel.page:SetPoint("TOPLEFT", 91, -235)
     panel.page:SetWidth(49); panel.page:SetJustifyH("CENTER")
     panel.checked = font(ledger, 11, muted)
-    panel.checked:SetPoint("TOPLEFT", 174, -238); panel.checked:SetWidth(335); panel.checked:SetJustifyH("CENTER")
-    local priceButton = button(ledger, "Refresh prices", 124, 24, 518, -231, refresh)
+    panel.checked:SetPoint("TOPLEFT", 192, -235); panel.checked:SetWidth(290); panel.checked:SetJustifyH("CENTER")
+    local priceButton = button(ledger, "Refresh prices", 128, 24, 490, -228, function() scanPurchases(false) end)
+    panel.priceButton = priceButton
     priceButton:SetScript("OnEnter", function(self)
         self.hovered = true; paintButton(self)
-        GameTooltip:SetOwner(self, "ANCHOR_TOP"); GameTooltip:SetText("Refresh market estimates")
-        GameTooltip:AddLine("Reads Auctionator's saved market estimates. Scan with Auctionator to update its underlying prices.", 1, 1, 1, true)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP"); GameTooltip:SetText(scanning and "Stop scan" or "Refresh prices")
+        GameTooltip:AddLine("Prices refresh when you open the AH. Search every purchased item again, even if it is in the mail, listed or sold. Hover an item for scan details.", 1, 1, 1, true)
         GameTooltip:Show()
     end)
     priceButton:SetScript("OnLeave", function(self) self.hovered = false; paintButton(self); GameTooltip:Hide() end)
 
     local history = CreateFrame("Frame", nil, panel)
     panel.history = history
-    history:SetSize(540, 327); history:SetPoint("CENTER", panel, "CENTER")
+    history:SetSize(540, 342); history:SetPoint("CENTER", panel, "CENTER")
     history:SetFrameStrata("FULLSCREEN_DIALOG"); history:EnableMouse(true)
     local historyCover = history:CreateTexture(nil, "BACKGROUND")
     historyCover:SetTexture(media .. "Journal"); historyCover:SetAllPoints()
-    button(history, "X", 25, 25, 496, -15, function() history:Hide() end)
+    button(history, "X", 25, 25, 479, -21, function() history:Hide() end)
     history.icon = history:CreateTexture(nil, "ARTWORK")
-    history.icon:SetSize(42, 42); history.icon:SetPoint("TOPLEFT", 23, -23); history.icon:SetTexCoord(.07, .93, .07, .93)
+    history.icon:SetSize(42, 42); history.icon:SetPoint("TOPLEFT", 37, -26); history.icon:SetTexCoord(.07, .93, .07, .93)
     history.name = font(history, 20)
-    history.name:SetPoint("TOPLEFT", 76, -20); history.name:SetSize(410, 25); history.name:SetWordWrap(false)
+    history.name:SetPoint("TOPLEFT", 87, -23); history.name:SetSize(382, 25); history.name:SetWordWrap(false)
     history.summary = font(history, 12)
-    history.summary:SetPoint("TOPLEFT", 76, -46); history.summary:SetWidth(410)
+    history.summary:SetPoint("TOPLEFT", 87, -49); history.summary:SetWidth(382)
     history.cost = font(history, 12, muted)
     history.cost:SetPoint("TOPLEFT", 23, -72); history.cost:SetWidth(494)
     local historyHeader = CreateFrame("Frame", nil, history, "BackdropTemplate")
     historyHeader:SetPoint("TOPLEFT", 21, -94); historyHeader:SetSize(498, 22); parchment(historyHeader, .83)
     local historyColumns = { { "when", "Purchased", 7, 172 }, { "qty", "Qty", 181, 58 },
         { "each", "Price each", 245, 113 }, { "total", "Total paid", 364, 126 } }
+    history.headers = {}
     for _, column in ipairs(historyColumns) do
         local label = font(historyHeader, 11)
+        history.headers[column[1]] = label
         label:SetPoint("LEFT", column[3], 0); label:SetSize(column[4], 20)
         if column[1] ~= "when" then label:SetJustifyH("RIGHT") end
         label:SetText(column[2])
@@ -755,13 +811,27 @@ local function buildPanel()
             if column[1] ~= "when" then label:SetJustifyH("RIGHT") end
             row[column[1]] = label
         end
+        row.when:SetWordWrap(false)
+        row:EnableMouse(true)
+        row:SetScript("OnEnter", function(self)
+            local sale = self.sale
+            if not sale then return end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetText(sale.name)
+            GameTooltip:AddLine(date("%b %d, %H:%M", sale.at))
+            GameTooltip:AddLine("After AH cut, excluding deposit: " .. money(sale.payout))
+            GameTooltip:AddLine("Matched units: " .. sale.matched .. "   Cost: " .. money(sale.cost))
+            if sale.reason then GameTooltip:AddLine(sale.reason .. ". Only matched units count toward profit.", 1, .75, .3, true) end
+            GameTooltip:Show()
+        end)
+        row:SetScript("OnLeave", function() GameTooltip:Hide() end)
         history.rows[index] = row
     end
-    history.previous = button(history, "<", 38, 24, 23, -283, function() history.page = history.page - 1; refresh() end)
-    history.next = button(history, ">", 38, 24, 128, -283, function() history.page = history.page + 1; refresh() end)
+    history.previous = button(history, "<", 38, 24, 41, -280, function() history.page = history.page - 1; refresh() end)
+    history.next = button(history, ">", 38, 24, 146, -280, function() history.page = history.page + 1; refresh() end)
     history.pageText = font(history, 12)
-    history.pageText:SetPoint("TOPLEFT", 66, -290); history.pageText:SetWidth(58); history.pageText:SetJustifyH("CENTER")
-    button(history, "Back to ledger", 130, 24, 385, -283, function() history:Hide() end)
+    history.pageText:SetPoint("TOPLEFT", 84, -287); history.pageText:SetWidth(58); history.pageText:SetJustifyH("CENTER")
+    button(history, "Back to ledger", 130, 24, 369, -280, function() history:Hide() end)
     history:Hide()
     applyLayout()
     panel:Hide()
@@ -788,11 +858,12 @@ events:SetScript("OnEvent", function(self, event, a, b)
         if a ~= addon then return end
         SimpleFlipsDB = SimpleFlipsDB or {}
         db = SimpleFlipsDB
+        market.init(db)
         db.records = db.records or {}
         db.invoices = db.invoices or {}
         db.session = db.session or {}
         db.fee = db.fee == 15 and 15 or 5
-        period = db.period == 3 and 3 or db.period == 2 and 2 or 1
+        period = db.period == 2 and 2 or (db.period == 1 and activeSession() and 1 or 3)
         buildPanel()
         installHooks()
         self:UnregisterEvent("ADDON_LOADED")
@@ -802,7 +873,7 @@ events:SetScript("OnEvent", function(self, event, a, b)
     elseif event == "AUCTION_HOUSE_SHOW" then
         searchCache = {}
         panel:Show()
-        refresh()
+        scanPurchases(true)
     elseif event == "AUCTION_HOUSE_CLOSED" then
         quote, searchCache = nil, {}
     elseif event == "ITEM_SEARCH_RESULTS_UPDATED" or event == "ITEM_SEARCH_RESULTS_ADDED" then

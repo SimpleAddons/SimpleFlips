@@ -10,7 +10,8 @@ local function portion(total, qty, taken)
 end
 
 local function nameKey(value)
-    return type(value) == "string" and value:lower() or ""
+    if type(value) ~= "string" then return "" end
+    return value:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):match("^%s*(.-)%s*$"):lower()
 end
 
 function ns.AddPurchase(db, id, name, quantity, cost, timestamp, live)
@@ -101,9 +102,14 @@ function ns.Summarize(db, cutoff, fee, getPrice, getName, through, includes)
     local result = { spent = 0, openCost = 0, pricedCost = 0, resale = 0, estimated = 0, realized = 0,
         realizedCost = 0, unmatched = 0, unmatchedSales = 0, unknownQty = 0, bought = 0, rows = {} }
     local ordered, lots, rows = {}, {}, {}
+    result.sales, result.received, result.matchedQty = {}, 0, 0
     for index, record in ipairs(db.records) do ordered[#ordered + 1] = { record = record, index = index } end
     table.sort(ordered, function(a, b)
-        if a.record.at == b.record.at then return a.index < b.index end
+        if a.record.at == b.record.at then
+            -- Mail arrival estimates can round a buy and sale to the same second.
+            if a.record.kind ~= b.record.kind then return a.record.kind == "buy" end
+            return a.index < b.index
+        end
         return a.record.at < b.record.at
     end)
 
@@ -113,7 +119,7 @@ function ns.Summarize(db, cutoff, fee, getPrice, getName, through, includes)
         local inPeriod = record.at >= cutoff and (not includes or includes(record.at, entry.index))
         if record.kind == "buy" then
             local name = getName(record.id) or record.name or ("Item #" .. record.id)
-            local lot = { id = record.id, name = name, qty = record.qty, cost = record.cost, inPeriod = inPeriod }
+            local lot = { id = record.id, name = name, original = record.name, qty = record.qty, cost = record.cost, inPeriod = inPeriod }
             lots[#lots + 1] = lot
             if inPeriod then
                 local row = rows[record.id] or { id = record.id, name = name, bought = 0, spent = 0, openQty = 0, openCost = 0, last = 0 }
@@ -126,14 +132,15 @@ function ns.Summarize(db, cutoff, fee, getPrice, getName, through, includes)
             end
         elseif record.kind == "sell" then
             local itemID, ambiguous
+            local saleName = nameKey(record.name)
             for _, lot in ipairs(lots) do
-                if lot.qty > 0 and nameKey(lot.name) == nameKey(record.name) then
+                if lot.qty > 0 and (nameKey(lot.name) == saleName or nameKey(lot.original) == saleName) then
                     if itemID and itemID ~= lot.id then ambiguous = true break end
                     itemID = lot.id
                 end
             end
             local quantity, proceeds = record.qty, record.proceeds
-            local matched = 0
+            local matched, basis = 0, 0
             if itemID and not ambiguous and quantity > 0 then
                 for _, lot in ipairs(lots) do
                     if quantity == 0 then break end
@@ -144,12 +151,24 @@ function ns.Summarize(db, cutoff, fee, getPrice, getName, through, includes)
                         lot.qty, lot.cost = lot.qty - take, lot.cost - cost
                         quantity, proceeds = quantity - take, proceeds - net
                         matched = matched + take
+                        basis = basis + cost
                         if inPeriod then
                             result.realized = result.realized + net - cost
                             result.realizedCost = result.realizedCost + cost
                         end
                     end
                 end
+            end
+            if inPeriod then
+                local net = record.proceeds - proceeds
+                result.received = result.received + net
+                result.matchedQty = result.matchedQty + matched
+                result.sales[#result.sales + 1] = {
+                    name = record.name, at = record.at, qty = record.qty, matched = matched,
+                    payout = record.proceeds, cost = basis, profit = matched > 0 and net - basis or nil,
+                    reason = record.qty == 0 and "Missing quantity" or ambiguous and "Multiple matching items"
+                        or quantity > 0 and "Missing purchase cost" or nil,
+                }
             end
             if inPeriod and (quantity > 0 or matched == 0) then
                 result.unmatched = result.unmatched + proceeds
@@ -186,6 +205,10 @@ function ns.Summarize(db, cutoff, fee, getPrice, getName, through, includes)
         if a.last == b.last then return a.name < b.name end
         return a.last > b.last
     end)
+    local sales = result.sales
+    for i = 1, math.floor(#sales / 2) do
+        sales[i], sales[#sales-i+1] = sales[#sales-i+1], sales[i]
+    end
     result.roi = result.pricedCost > 0 and result.estimated / result.pricedCost * 100 or nil
     return result
 end
