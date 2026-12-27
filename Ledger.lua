@@ -98,9 +98,16 @@ function ns.RememberInvoice(db, signature, expiry, claimed)
     claimed[#db.invoices] = true
 end
 
+-- Inclusive timestamps use record indices to separate stops and starts in the same second.
+function ns.InRun(run, at, index)
+    if not run or at < run.start or (at == run.start and index < (run.firstRecord or 1)) then return false end
+    return not run.finish or at < run.finish or (at == run.finish and index <= (run.lastRecord or math.huge))
+end
+
 function ns.Summarize(db, cutoff, fee, getPrice, getName, through, includes)
     local result = { spent = 0, openCost = 0, pricedCost = 0, resale = 0, estimated = 0, realized = 0,
         realizedCost = 0, unmatched = 0, unmatchedSales = 0, unknownQty = 0, bought = 0, rows = {} }
+    result.flipProfit, result.flipQty = 0, 0
     local ordered, lots, rows = {}, {}, {}
     result.sales, result.received, result.matchedQty = {}, 0, 0
     for index, record in ipairs(db.records) do ordered[#ordered + 1] = { record = record, index = index } end
@@ -115,8 +122,9 @@ function ns.Summarize(db, cutoff, fee, getPrice, getName, through, includes)
 
     for _, entry in ipairs(ordered) do
         local record = entry.record
-        if through and record.at > through then break end
-        local inPeriod = record.at >= cutoff and (not includes or includes(record.at, entry.index))
+        -- Later payouts close earlier lots, but only payouts inside the window
+        -- contribute to its cash flow. Keep the two views independent.
+        local inPeriod = (not through or record.at <= through) and record.at >= cutoff and (not includes or includes(record.at, entry.index))
         if record.kind == "buy" then
             local name = getName(record.id) or record.name or ("Item #" .. record.id)
             local lot = { id = record.id, name = name, original = record.name, qty = record.qty, cost = record.cost, inPeriod = inPeriod }
@@ -152,6 +160,10 @@ function ns.Summarize(db, cutoff, fee, getPrice, getName, through, includes)
                         quantity, proceeds = quantity - take, proceeds - net
                         matched = matched + take
                         basis = basis + cost
+                        if lot.inPeriod then
+                            result.flipProfit = result.flipProfit + net - cost
+                            result.flipQty = result.flipQty + take
+                        end
                         if inPeriod then
                             result.realized = result.realized + net - cost
                             result.realizedCost = result.realizedCost + cost

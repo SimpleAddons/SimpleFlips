@@ -4,7 +4,8 @@ local db, panel
 local events = CreateFrame("Frame")
 local quote, commodityOrder, itemOrders, searchCache = nil, nil, {}, {}
 local mailboxOpen, mailRetry = false, 0
-local period, page = 3, 1
+local period, page = 2, 1
+local selectedRun
 local ROWS = 5
 local query, stockIndex, sortKey, descending = "", 1, "last", true
 local stockFilters = { "All purchases", "Unsold items", "Sold items" }
@@ -68,7 +69,7 @@ local function scanPurchases(automatic)
 end
 
 local function money(copper)
-    if copper == nil then return "â€”" end
+    if copper == nil then return "-" end
     local sign = copper < 0 and "-" or ""
     copper = math.floor(math.abs(copper) + .5)
     local gold, silver, change = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
@@ -85,7 +86,7 @@ local function recordConfirmed(id, quantity, cost)
     if not db or not positive(id) or not positive(quantity) or not positive(cost) then return end
     local name = itemName(id) or ("Item #" .. id)
     if ns.AddPurchase(db, id, name, quantity, cost, timestamp(), true) then
-        announce("Bought " .. quantity .. " Ã— " .. name .. " for " .. money(cost))
+        announce("Bought " .. quantity .. " x " .. name .. " for " .. money(cost))
         refresh()
     end
 end
@@ -226,8 +227,12 @@ local function checkMailbox()
     C_Timer.After(3, retry)
 end
 
+local function currentRun()
+    return selectedRun or db.session[#db.session]
+end
+
 local function cutoff()
-    if period == 1 then return db.session[1] and db.session[1].start or math.huge end
+    if period == 1 then return currentRun() and currentRun().start or math.huge end
     if period == 2 then
         local today = date("*t", timestamp())
         today.hour, today.min, today.sec = 0, 0, 0
@@ -241,22 +246,17 @@ local function activeSession()
     return range and not range.finish and range or nil
 end
 
-local function sessionIncludes(at, index)
-    for _, range in ipairs(db.session) do
-        local afterStart = at > range.start or (at == range.start and index >= (range.firstRecord or 1))
-        local beforeStop = not range.finish or at < range.finish
-            or (at == range.finish and index <= (range.lastRecord or math.huge))
-        if afterStart and beforeStop then return true end
-    end
-    return false
+local function sessionElapsed(range)
+    range = range or currentRun()
+    return range and math.max(0, (range.finish or timestamp()) - range.start) or 0
 end
 
-local function sessionElapsed()
-    local seconds = 0
-    for _, range in ipairs(db.session) do
-        seconds = seconds + math.max(0, (range.finish or timestamp()) - range.start)
-    end
-    return seconds
+local function duration(seconds)
+    return string.format("%02d:%02d:%02d", math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60)
+end
+
+local function runName(range)
+    return range.name or date("%b %d, %H:%M", range.start)
 end
 
 local function stopSession()
@@ -266,11 +266,16 @@ end
 
 local function updateTimer()
     if not panel then return end
-    local seconds = sessionElapsed()
-    panel.timer:SetText(string.format("%s  %02d:%02d:%02d", activeSession() and "Running" or "Stopped",
-        math.floor(seconds / 3600), math.floor(seconds / 60) % 60, seconds % 60))
-    panel.sessionButton.primary = not activeSession()
-    panel.sessionButton:SetText(activeSession() and "Stop" or "Start")
+    local running, range = activeSession(), currentRun()
+    panel.running:SetShown(running ~= nil and period ~= 1 and not db.compact)
+    if db.compact then
+        panel.tabs[1]:SetText(running and period ~= 1 and duration(sessionElapsed(running)) or "Session")
+    end
+    if running then panel.running:SetText("Session running  " .. duration(sessionElapsed(running))) end
+    if period ~= 1 then return end
+    panel.timer:SetText(range and ((range.finish and runName(range) or "Running") .. "  " .. duration(sessionElapsed())) or "Start a new session")
+    panel.sessionButton.primary = not running
+    panel.sessionButton:SetText(running and (selectedRun and "Live" or "Stop") or "Start")
 end
 
 local function font(parent, size, color)
@@ -384,8 +389,8 @@ local function refreshHistory(summary, from, through, includes)
         entries = ns.PurchaseHistory(db, selected.id, from, through, includes)
         history.icon:SetTexture(C_Item and safe(C_Item.GetItemIconByID, selected.id) or "Interface\\Icons\\INV_Misc_QuestionMark")
         history.name:SetText(selected.name)
-        history.summary:SetText(periodNames[period] .. "  â€¢  Bought " .. selected.bought .. "  â€¢  Unsold " .. selected.openQty)
-        history.cost:SetText("Avg. paid " .. money(selected.average) .. "  â€¢  Break-even " .. money(selected.breakEven) .. " each")
+        history.summary:SetText(periodNames[period] .. "  |  Bought " .. selected.bought .. "  |  Unsold " .. selected.openQty)
+        history.cost:SetText("Avg. paid " .. money(selected.average) .. "  |  Break-even " .. money(selected.breakEven) .. " each")
     end
     local pages = math.max(1, math.ceil(#entries / HISTORY_ROWS))
     history.page = math.max(1, math.min(history.page, pages))
@@ -423,11 +428,12 @@ refresh = function()
         if names[id] == nil then names[id] = itemName(id) or false end
         return names[id] or nil
     end
-    local lastRange = db.session[#db.session]
-    local through = period == 1 and lastRange and lastRange.finish or nil
+    local range = period == 1 and currentRun()
+    local through = range and range.finish or nil
     local from = cutoff()
-    local includes = period == 1 and sessionIncludes or nil
+    local includes = period == 1 and function(at, index) return ns.InRun(range, at, index) end or nil
     local summary = ns.Summarize(db, from, db.fee, price, name, through, includes)
+    updateTimer()
     local hasEstimate = summary.pricedCost > 0
     panel.spent:SetText(money(summary.spent))
     panel.bought:SetText(tostring(summary.bought))
@@ -435,16 +441,16 @@ refresh = function()
     panel.resale:SetText(money(hasEstimate and summary.resale or nil))
     panel.estimated:SetText(money(hasEstimate and summary.estimated or nil))
     panel.realized:SetText(money(summary.realizedCost > 0 and summary.realized or nil))
-    panel.roi:SetText(summary.roi and string.format("%.1f%%", summary.roi) or "â€”")
+    panel.roi:SetText(summary.roi and string.format("%.1f%%", summary.roi) or "-")
     profitColor(panel.estimated, hasEstimate and summary.estimated or nil)
     profitColor(panel.realized, summary.realizedCost > 0 and summary.realized or nil)
     profitColor(panel.roi, summary.roi)
     if period == 1 then
-        updateTimer()
         local seconds = sessionElapsed()
-        local estimatedRate = seconds > 0 and hasEstimate and summary.estimated * 3600 / seconds or nil
-        local realizedRate = seconds > 0 and summary.realizedCost > 0 and summary.realized * 3600 / seconds or nil
-        panel.rates:SetText("Est/hr " .. money(estimatedRate) .. "    Real/hr " .. money(realizedRate))
+        local perHour = seconds > 0 and summary.realizedCost > 0 and summary.realized * 3600 / seconds or nil
+        panel.rates:SetText("During run: " .. money(summary.realizedCost > 0 and summary.realized or nil)
+            .. "    From purchases: " .. money(summary.flipQty > 0 and summary.flipProfit or nil)
+            .. (db.compact and "" or "    Realized/hr: " .. money(perHour)))
     end
     panel.fee:SetText("AH cut: " .. db.fee .. "%")
     for index, tab in ipairs(panel.tabs) do
@@ -479,7 +485,7 @@ refresh = function()
             row.average:SetText(money(data.average))
             row.market:SetText(money(data.market))
             row.breakEven:SetText(money(data.breakEven))
-            row.profit:SetText(data.openQty > 0 and money(data.estimated) or "â€”")
+            row.profit:SetText(data.openQty > 0 and money(data.estimated) or "-")
             profitColor(row.profit, data.openQty > 0 and data.estimated or nil)
             row:Show()
         else row:Hide() end
@@ -487,7 +493,7 @@ refresh = function()
     panel.empty:SetText(#summary.rows == 0 and "No purchases in this period." or "No items match your search or filter.")
     panel.empty:SetShown(#filtered == 0)
     local notes = {}
-    if period == 1 and not activeSession() then notes[#notes + 1] = "Stopped - check Lifetime for all payouts"
+    if period == 1 then notes[#notes + 1] = "Payouts by collection period | Purchases include later sales"
     elseif #summary.sales == 0 then notes[#notes + 1] = "Open mailbox before collecting payouts"
     else notes[#notes + 1] = "Click Realized profit for sales" end
     if summary.unknownQty > 0 then notes[#notes + 1] = summary.unknownQty .. " units without market prices" end
@@ -502,6 +508,10 @@ local function applyLayout()
     local offset = session and 0 or 40
     panel:SetSize(compact and 375 or 660, (compact and 293 or 509) - offset)
     panel.sessionControls:SetShown(session)
+    panel.timer:SetWidth(compact and 168 or 436)
+    panel.rates:SetWidth(compact and 337 or 614)
+    if not compact then panel.tabs[1]:SetText("Session") end
+    panel.runList:Hide()
     panel.compactButton.vertical:SetShown(compact)
     if compact then panel.history:Hide() end
     local columns = compact and 2 or 4
@@ -521,6 +531,115 @@ local function applyLayout()
     panel.ledger:SetPoint("TOPLEFT", panel, "TOPLEFT", 0, -223 + offset)
     panel.ledger:SetPoint("BOTTOMRIGHT", panel, "BOTTOMRIGHT", 0, 0)
     panel.ledger:SetShown(not compact)
+end
+
+local function buildRunList(selectPeriod)
+    local list = CreateFrame("Frame", nil, panel)
+    panel.runList = list
+    list:SetSize(592, 338)
+    list:SetPoint("CENTER")
+    list:SetFrameStrata("FULLSCREEN_DIALOG")
+    list:EnableMouse(true)
+    local background = list:CreateTexture(nil, "BACKGROUND")
+    background:SetAllPoints()
+    background:SetTexture(media .. "Journal")
+    local function text(parent, title, x, y, width, size)
+        local label = font(parent, size or 12)
+        label:SetPoint("TOPLEFT", x, y)
+        label:SetSize(width, size and size + 6 or 19)
+        label:SetWordWrap(false)
+        label:SetText(title)
+        return label
+    end
+    text(list, "Session history", 37, -23, 380, 19)
+    button(list, "X", 24, 24, 532, -23, function() list:Hide() end)
+    text(list, "Click a run to open it. Hover for later sales. Rename the open run below.", 30, -51, 532)
+    local fields = {{"Run", 0, 140}, {"Duration", 143, 76}, {"Spent", 222, 93},
+        {"During run", 318, 101}, {"Profit/hr", 422, 103}}
+    for _, field in ipairs(fields) do text(list, field[1], 34 + field[2], -78, field[3]) end
+    local rows, pageIndex, pages = {}, 1, 1
+    local function render()
+        local count = #db.session - (activeSession() and 1 or 0)
+        pages = math.max(1, math.ceil(count / 5))
+        pageIndex = math.max(1, math.min(pageIndex, pages))
+        list.page:SetText(pageIndex .. " / " .. pages)
+        list.empty:SetShown(count == 0)
+        for i, row in ipairs(rows) do
+            local index = count - (pageIndex-1)*5 - i + 1
+            local run = db.session[index]
+            row:SetShown(run ~= nil)
+            if run then
+                local result = ns.Summarize(db, run.start, db.fee, function() end, itemName, run.finish,
+                    function(at, pos) return ns.InRun(run, at, pos) end)
+                local seconds = sessionElapsed(run)
+                local profit = result.realizedCost > 0 and result.realized or nil
+                local rate = seconds > 0 and profit and profit * 3600 / seconds or nil
+                row.run, row.summary = run, result
+                row[1]:SetText(runName(run))
+                row[2]:SetText(duration(seconds))
+                row[3]:SetText(money(result.spent))
+                row[4]:SetText(money(profit))
+                row[5]:SetText(money(rate))
+                profitColor(row[4], profit)
+                profitColor(row[5], rate)
+            end
+        end
+    end
+    for i = 1, 5 do
+        local row = CreateFrame("Button", nil, list, "BackdropTemplate")
+        rows[i] = row
+        row:SetSize(536, 29)
+        row:SetPoint("TOPLEFT", 28, -99 - (i-1)*32)
+        parchment(row, i % 2 == 0 and .87 or .97)
+        for j, field in ipairs(fields) do row[j] = text(row, "", 6 + field[2], -5, field[3], 11) end
+        row:SetScript("OnClick", function(self) selectPeriod(1, self.run) end)
+        row:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetText(date("%b %d %Y, %H:%M", self.run.start))
+            GameTooltip:AddLine("Units bought: " .. self.summary.bought)
+            GameTooltip:AddLine("Profit from these purchases, including later payouts: " ..
+                money(self.summary.flipQty > 0 and self.summary.flipProfit or nil), 1, .83, .45, true)
+            GameTooltip:AddLine("During run counts payouts recorded while the timer ran.", 1, 1, 1, true)
+            GameTooltip:Show()
+        end)
+        row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    end
+    list.empty = text(list, "Stop a session to save your first run.", 110, -155, 390, 14)
+    list.page = text(list, "", 90, -280, 55)
+    button(list, "<", 35, 24, 41, -278, function() pageIndex = pageIndex-1; render() end)
+    button(list, ">", 35, 24, 143, -278, function() pageIndex = pageIndex+1; render() end)
+    local edit = CreateFrame("EditBox", nil, list, "BackdropTemplate")
+    edit:SetPoint("TOPLEFT", 197, -278)
+    edit:SetSize(218, 24)
+    parchment(edit, 1)
+    edit:SetFont(serif, 12, "")
+    edit:SetTextInsets(6,6,0,0)
+    edit:SetTextColor(unpack(ink))
+    edit:SetAutoFocus(false)
+    edit:SetMaxLetters(22)
+    local function saveName()
+        if not list.target then return end
+        local name = edit:GetText():gsub("|", ""):match("^%s*(.-)%s*$")
+        list.target.name = name ~= "" and name or nil
+        edit:SetText(runName(list.target))
+        edit:ClearFocus()
+        render()
+        updateTimer()
+    end
+    edit:SetScript("OnEnterPressed", saveName)
+    edit:SetScript("OnEscapePressed", function() edit:ClearFocus(); list:Hide() end)
+    local save = button(list, "Save name", 121, 24, 427, -278, saveName)
+    list.open = function()
+        local run = currentRun()
+        list.target = run
+        edit:SetShown(run ~= nil)
+        save:SetShown(run ~= nil)
+        edit:SetText(run and runName(run) or "")
+        pageIndex = 1
+        render()
+        list:Show()
+    end
+    list:Hide()
 end
 
 local function buildPanel()
@@ -576,39 +695,47 @@ local function buildPanel()
         GameTooltip:Show()
     end)
     panel.fee:SetScript("OnLeave", function(self) self.hovered = false; self.pressed = false; paintButton(self); GameTooltip:Hide() end)
+    local function selectPeriod(index, run)
+        period, page, selectedRun = index, 1, run
+        panel.history:Hide()
+        panel.search:SetText("")
+        query, stockIndex = "", 1
+        applyLayout()
+        refresh()
+    end
     panel.tabs = {}
     for index, label in ipairs({ "Session", "Today", "Lifetime" }) do
         panel.tabs[index] = button(panel, label, 90, 25, 24 + (index - 1) * 96, -50, function()
-            period, page = index, 1
-            db.period = index
-            panel.history:Hide()
-            applyLayout()
-            refresh()
+            selectPeriod(index)
         end)
     end
-    panel.sessionControls = CreateFrame("Frame", nil, panel)
+    panel.running = button(panel, "", 192, 25, 366, -50, function() selectPeriod(1) end)
+    panel.running.primary = true
+    panel.running:Hide()
+    panel.sessionControls = CreateFrame    panel.sessionControls = CreateFrame("Frame", nil, panel)
     panel.sessionControls:SetAllPoints(panel)
     panel.timer = font(panel.sessionControls, 13)
-    panel.timer:SetPoint("TOPLEFT", 19, -85)
+    panel.timer:SetPoint("TOPLEFT", 20, -85)
+    panel.timer:SetWidth(168)
+    panel.timer:SetWordWrap(false)
     panel.sessionButton = button(panel.sessionControls, "Start", 62, 23, 0, 0, function()
-        if activeSession() then stopSession()
-        else db.session[#db.session + 1] = { start = timestamp(), firstRecord = #db.records + 1 } end
-        period, page, db.period = 1, 1, 1
-        refresh()
+        if activeSession() then
+            if not selectedRun then stopSession() end
+        else
+            db.session[#db.session+1] = { start = timestamp(), firstRecord = #db.records+1 }
+        end
+        selectPeriod(1)
     end)
     panel.sessionButton:ClearAllPoints()
-    panel.sessionButton:SetPoint("TOPRIGHT", -88, -80)
-    local reset = button(panel.sessionControls, "Reset", 62, 23, 0, 0, function()
-        local running = activeSession()
-        db.session = running and { { start = timestamp(), firstRecord = #db.records + 1 } } or {}
-        period, page, db.period = 1, 1, 1
-        refresh()
+    panel.sessionButton:SetPoint("TOPRIGHT", -111, -80)
+    local runs = button(panel.sessionControls, "History", 84, 23, 0, 0, function()
+        panel.history:Hide()
+        panel.runList.open()
     end)
-    reset:ClearAllPoints()
-    reset:SetPoint("TOPRIGHT", -19, -80)
+    runs:ClearAllPoints()
+    runs:SetPoint("TOPRIGHT", -20, -80)
     panel.rates = font(panel.sessionControls, 11, muted)
     panel.rates:SetPoint("TOPLEFT", 19, -105)
-    panel.rates:SetWidth(337)
     panel.rates:SetWordWrap(false)
 
     local metrics = { { "spent", "Total spent" }, { "bought", "Items bought" },
@@ -647,6 +774,7 @@ local function buildPanel()
     panel.ledger = CreateFrame("Frame", nil, panel)
     local ledger = panel.ledger
     local search = CreateFrame("EditBox", nil, ledger, "BackdropTemplate")
+    panel.search = search
     search:SetPoint("TOPLEFT", 18, -3); search:SetSize(245, 25)
     parchment(search, 1)
     if search:SetFont(serif, 12, "") == false then search:SetFont(STANDARD_TEXT_FONT or "Fonts\\FRIZQT__.TTF", 12, "") end
@@ -833,9 +961,15 @@ local function buildPanel()
     history.pageText:SetPoint("TOPLEFT", 84, -287); history.pageText:SetWidth(58); history.pageText:SetJustifyH("CENTER")
     button(history, "Back to ledger", 130, 24, 369, -280, function() history:Hide() end)
     history:Hide()
+    buildRunList(selectPeriod)
     applyLayout()
     panel:Hide()
-    panel:SetScript("OnShow", refresh)
+    panel.openToday = function() selectPeriod(2) end
+    panel:SetScript("OnShow", panel.openToday)
+    panel:SetScript("OnHide", function()
+        panel.runList:Hide()
+        panel.history:Hide()
+    end)
     table.insert(UISpecialFrames, "SimpleFlipsPanel")
 end
 
@@ -845,7 +979,7 @@ events:SetScript("OnUpdate", function(_, delta)
     timerElapsed = timerElapsed + delta
     if timerElapsed >= 1 then
         timerElapsed = 0
-        if period == 1 and panel and panel:IsShown() then updateTimer() end
+        if panel and panel:IsShown() then updateTimer() end
     end
     if elapsed >= 5 then
         elapsed = 0
@@ -863,7 +997,7 @@ events:SetScript("OnEvent", function(self, event, a, b)
         db.invoices = db.invoices or {}
         db.session = db.session or {}
         db.fee = db.fee == 15 and 15 or 5
-        period = db.period == 2 and 2 or (db.period == 1 and activeSession() and 1 or 3)
+        period, db.period = 2, nil
         buildPanel()
         installHooks()
         self:UnregisterEvent("ADDON_LOADED")
@@ -872,7 +1006,7 @@ events:SetScript("OnEvent", function(self, event, a, b)
     elseif event == "PLAYER_LOGOUT" then stopSession()
     elseif event == "AUCTION_HOUSE_SHOW" then
         searchCache = {}
-        panel:Show()
+        if panel:IsShown() then panel.openToday() else panel:Show() end
         scanPurchases(true)
     elseif event == "AUCTION_HOUSE_CLOSED" then
         quote, searchCache = nil, {}

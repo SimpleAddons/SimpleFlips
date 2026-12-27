@@ -2,7 +2,7 @@
 ## Title: SimpleFlips
 ## Notes: Auction House purchase and resale profit ledger for World of Warcraft Forever.
 ## Author: SimpleAddons
-## Version: 0.2.5
+## Version: 0.2.6
 ## SavedVariablesPerCharacter: SimpleFlipsDB
 Ledger.lua
 Market.lua
